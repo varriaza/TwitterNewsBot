@@ -47,8 +47,14 @@ def get_tweets(username: str, stop_date: str) -> List[Tweet]:
     # Calculate next day for comparison
     next_day = target_date + datetime.timedelta(days=1)
 
-    url = "https://api.twitterapi.io/twitter/user/last_tweets"
-    headers = {"X-API-Key": keys["twitter_api_io_key"]}
+    key = (keys.get("blipbird_api_key") or "").strip()
+    host = "api.blipbird.com" if key else "api.twitterapi.io"
+    url = f"https://{host}/twitter/user/last_tweets"
+    headers = {"X-API-Key": key or keys["twitter_api_io_key"]}
+    max_pages = int(keys.get("blipbird_max_pages", 1)) if key else None
+    if max_pages is not None and max_pages < 1:
+        raise ValueError("blipbird_max_pages must be positive")
+    seen_cursors = set()
 
     all_tweets = []
     cursor = ""
@@ -60,14 +66,25 @@ def get_tweets(username: str, stop_date: str) -> List[Tweet]:
             "cursor": cursor,
         }
 
-        response = requests.request("GET", url, headers=headers, params=querystring)
+        seen_cursors.add(cursor)
+        response = requests.request(
+            "GET", url, headers=headers, params=querystring, timeout=30, allow_redirects=False
+        )
 
         if response.status_code != 200:
+            if key:
+                raise RuntimeError(f"Timeline for {username} returned HTTP {response.status_code}")
             print(f"Error: {response.status_code}")
-            print(response.text)
             break
 
         full_data = response.json()
+        if key and (
+            not isinstance(full_data, dict)
+            or full_data.get("status") == "error"
+            or not isinstance(full_data.get("data"), dict)
+            or not isinstance(full_data["data"].get("tweets"), list)
+        ):
+            raise RuntimeError(f"Invalid timeline response for {username}")
 
         # The API response has tweets in data.tweets, not directly in data
         if "data" in full_data and "tweets" in full_data["data"]:
@@ -109,30 +126,18 @@ def get_tweets(username: str, stop_date: str) -> List[Tweet]:
             if reached_date_limit:
                 break
 
-            len_tweets = len(tweets)
-            has_next_page = full_data.get("has_next_page", False)
-
-            # Check if there are more pages
-            if len_tweets == 20 and has_next_page:
-                cursor = full_data.get("next_cursor", "")
-                if cursor == "":
-                    raise ValueError(
-                        f"No cursor found for {username} but has_next_page is True"
-                    )
-            else:
-                if len_tweets != 20 and not has_next_page:
-                    print(
-                        f"Stopping due to <20 tweets and no more pages for {username}"
-                    )
-                elif len_tweets != 20:
-                    print(f"Stopping due to <20 tweets for {username}")
-                elif not has_next_page:
-                    print(f"Stopping due to no more pages for {username}")
-                else:
-                    raise ValueError(
-                        f"Not sure why tweets are not 20 and there are no more pages for {username}."
-                    )
+            # A short page can still precede the requested day.
+            if not full_data.get("has_next_page"):
                 break
+            if not key and len(tweets) != 20:
+                break  # Preserve the original provider's stopping rule.
+            cursor = full_data.get("next_cursor")
+            if not cursor or cursor in seen_cursors:
+                raise ValueError(f"Missing or repeated timeline cursor for {username}")
+            if max_pages is not None and len(seen_cursors) >= max_pages:
+                raise ValueError(
+                    f"Incomplete day for {username}: reached blipbird_max_pages={max_pages}"
+                )
         else:
             print("No tweets found in response")
             break
@@ -157,9 +162,9 @@ def _convert_api_tweet_to_tweet_object(tweet_data: dict) -> List[Tweet]:
     result_tweets = []
 
     # Get the current tweet's username
-    username = tweet_data["author"].get("userName", "")
+    username = (tweet_data.get("author") or {}).get("userName", "")
     if not username:
-        raise ValueError(f"Username not found! tweet_data:\n{tweet_data}")
+        raise ValueError("Missing username in timeline post")
 
     # Parse created_at for the current tweet
     created_at_str = tweet_data.get("createdAt", "")
@@ -187,7 +192,7 @@ def _convert_api_tweet_to_tweet_object(tweet_data: dict) -> List[Tweet]:
         original_tweet_data = tweet_data["retweeted_tweet"]
         original_tweet_id = str(uuid.uuid4())
 
-        original_username = original_tweet_data["author"].get("userName", "")
+        original_username = (original_tweet_data.get("author") or {}).get("userName", "")
 
         # Parse the date of the original tweet
         original_created_at_str = original_tweet_data.get("createdAt", "")
